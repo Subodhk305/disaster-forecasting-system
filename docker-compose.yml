@@ -1,0 +1,338 @@
+version: '3.8'
+
+services:
+  # PostgreSQL with PostGIS
+  postgres:
+    image: postgis/postgis:15-3.4
+    container_name: disaster_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: disaster_db
+      POSTGRES_USER: disaster_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-DisasterGuard2024}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/database/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - disaster_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U disaster_admin -d disaster_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for caching and message queue
+  redis:
+    image: redis:7-alpine
+    container_name: disaster_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redis123}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - disaster_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Data Ingestion Service
+  data_ingestion:
+    build: ./backend/data_ingestion
+    container_name: disaster_data_ingestion
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: disaster_db
+      POSTGRES_USER: disaster_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-DisasterGuard2024}
+    volumes:
+      - ./data:/app/data
+    networks:
+      - disaster_network
+
+  # Data Preprocessing Service
+  data_preprocessing:
+    build: ./backend/data_preprocessing
+    container_name: disaster_data_preprocessing
+    restart: unless-stopped
+    depends_on:
+      - data_ingestion
+      - redis
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+    volumes:
+      - ./data:/app/data
+    networks:
+      - disaster_network
+
+  # AI Prediction Service
+  ai_prediction:
+    build: ./backend/ai_prediction
+    container_name: disaster_ai_prediction
+    restart: unless-stopped
+    depends_on:
+      - data_preprocessing
+      - redis
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+    volumes:
+      - model_weights:/app/weights
+      - ./models:/app/models
+    ports:
+      - "8001:8000"
+    networks:
+      - disaster_network
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Optimization Service
+  optimization:
+    build: ./backend/optimization
+    container_name: disaster_optimization
+    restart: unless-stopped
+    depends_on:
+      - ai_prediction
+      - redis
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+    ports:
+      - "8002:8000"
+    networks:
+      - disaster_network
+
+  # API Gateway
+  api_gateway:
+    build: ./backend/api_gateway
+    container_name: disaster_api_gateway
+    restart: unless-stopped
+    depends_on:
+      - ai_prediction
+      - optimization
+      - postgres
+      - redis
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: disaster_db
+      POSTGRES_USER: disaster_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-DisasterGuard2024}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-super-secret-jwt-key-change-in-production}
+    ports:
+      - "8000:8000"
+    networks:
+      - disaster_network
+
+  # Frontend Dashboard
+  frontend:
+    build: ./frontend
+    container_name: disaster_frontend
+    restart: unless-stopped
+    depends_on:
+      - api_gateway
+    environment:
+      REACT_APP_API_URL: http://api_gateway:8000/api/v1
+      REACT_APP_WS_URL: ws://api_gateway:8000/ws
+      REACT_APP_MAPBOX_TOKEN: ${MAPBOX_TOKEN}
+    ports:
+      - "3000:3000"
+    networks:
+      - disaster_network
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: disaster_nginx
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - api_gateway
+      - frontend
+    networks:
+      - disaster_network
+
+  # Prometheus for metrics
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: disaster_prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - disaster_network
+
+  # Grafana for visualization
+  grafana:
+    image: grafana/grafana:latest
+    container_name: disaster_grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-grafana123}
+      GF_INSTALL_PLUGINS: grafana-piechart-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    ports:
+      - "3001:3000"
+    networks:
+      - disaster_network
+    depends_on:
+      - prometheus
+
+  # Elasticsearch for logging
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: disaster_elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    networks:
+      - disaster_network
+
+  # Kibana for log visualization
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.11.0
+    container_name: disaster_kibana
+    restart: unless-stopped
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "5601:5601"
+    networks:
+      - disaster_network
+    depends_on:
+      - elasticsearch
+
+  # Logstash for log processing
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.11.0
+    container_name: disaster_logstash
+    restart: unless-stopped
+    volumes:
+      - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf
+    ports:
+      - "5000:5000"
+    networks:
+      - disaster_network
+    depends_on:
+      - elasticsearch
+
+  # Celery worker for background tasks
+  celery_worker:
+    build: ./backend
+    container_name: disaster_celery_worker
+    restart: unless-stopped
+    command: celery -A tasks worker --loglevel=info
+    depends_on:
+      - redis
+      - postgres
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: disaster_db
+      POSTGRES_USER: disaster_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-DisasterGuard2024}
+    volumes:
+      - ./backend:/app
+    networks:
+      - disaster_network
+
+  # Celery beat for scheduled tasks
+  celery_beat:
+    build: ./backend
+    container_name: disaster_celery_beat
+    restart: unless-stopped
+    command: celery -A tasks beat --loglevel=info
+    depends_on:
+      - redis
+      - postgres
+      - celery_worker
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+    volumes:
+      - ./backend:/app
+    networks:
+      - disaster_network
+
+  # Model training service
+  model_trainer:
+    build: ./backend/ai_prediction
+    container_name: disaster_model_trainer
+    restart: "no"
+    depends_on:
+      - data_preprocessing
+      - redis
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis123}
+      TRAINING_MODE: "scheduled"
+    volumes:
+      - model_weights:/app/weights
+      - ./models:/app/models
+      - ./data:/app/data
+    networks:
+      - disaster_network
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+networks:
+  disaster_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  model_weights:
+  prometheus_data:
+  grafana_data:
+  elasticsearch_data:
